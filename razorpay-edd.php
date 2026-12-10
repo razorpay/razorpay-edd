@@ -87,9 +87,12 @@ function razorpay_check_response($response, $order_no)
     }
 
     // Already settled (for example by the order.paid webhook, or a repeated form
-    // submit): never settle it again or flip it to failed.
+    // submit): never settle it again or flip it to failed. The webhook settles the
+    // order in Razorpay's request, not the buyer's, so the buyer's cart is still
+    // full here; empty it so the purchased items cannot be checked out again.
     if (edd_is_payment_complete($order_no) === true)
     {
+        edd_empty_cart();
         edd_send_to_success_page();
         return;
     }
@@ -142,13 +145,17 @@ function razorpay_check_response($response, $order_no)
     }
     catch (Exception $e)
     {
-        // The payment could not be fetched from Razorpay (network or API error).
-        // Leave the order pending so the order.paid webhook can still settle it,
-        // instead of marking a possibly paid order as failed.
+        // The signature is valid, so the buyer has paid, but the payment could not be
+        // fetched from Razorpay (network or API error) to check the amount. Leave the
+        // order pending for the order.paid webhook to settle, and send the buyer to the
+        // receipt (which shows it as pending) with an empty cart, not back to checkout
+        // where they could pay again.
         edd_insert_payment_note($order_no, 'Razorpay Transaction ID: ' . $razorpayPaymentId .
             "\nEDD_ERROR: Could not verify the payment with Razorpay. " . $e->getMessage());
-        edd_set_error('server_direct_validation', __('We could not confirm your payment yet. If you were charged, your order will be updated shortly.', 'edd-razorpay-gateway'));
-        edd_send_back_to_checkout();
+        edd_empty_cart();
+        // The confirmation page (or the success page when none is set) is the page on
+        // which EDD runs the edd_payment_confirm_razorpay filter that adds the notice.
+        edd_redirect(add_query_arg('payment-confirmation', 'razorpay', edd_get_confirmation_page_uri()));
         return;
     }
 
@@ -189,6 +196,25 @@ function razorpay_payment_mismatch($payment, $order)
 
     return null;
 }
+
+/**
+ * Notice on the success page when the payment-return callback could not confirm the
+ * payment with Razorpay (see razorpay_check_response). The receipt below it shows the
+ * order as pending until the order.paid webhook settles it.
+ *
+ * @param  string $content success page content
+ * @return string
+ */
+function razorpay_payment_confirm_content($content)
+{
+    $notice = '<div class="edd-alert edd-alert-warn"><p>' .
+        esc_html__('We could not confirm your payment with Razorpay yet. If you were charged, your order will be updated shortly.', 'edd-razorpay-gateway') .
+        '</p></div>';
+
+    return $notice . $content;
+}
+
+add_filter('edd_payment_confirm_razorpay', 'razorpay_payment_confirm_content');
 
 function updateOrder($success, $razorpayPaymentId, $order_no, $error, $error_message)
 {
