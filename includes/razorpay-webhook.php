@@ -125,15 +125,15 @@ class RZP_EDD_Webhook
 
         $payment = $this->getPaymentEntity($razorpayPaymentId, $data);
 
-        $amount = $this->getOrderAmountAsInteger($order);
+        $mismatch = razorpay_payment_mismatch($payment, $order);
 
-        if($payment['amount'] === $amount)
+        if ($mismatch === null)
         {
             $success = true;
         }
         else
         {
-            $error = 'EDD_ERROR: Payment to Razorpay Failed. Amount mismatch.';
+            $error = 'EDD_ERROR: Payment to Razorpay Failed. ' . $mismatch;
         }
 
         updateOrder($success, $razorpayPaymentId, $orderId, $error, $errorMessage);
