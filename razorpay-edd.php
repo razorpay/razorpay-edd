@@ -124,9 +124,10 @@ function razorpay_check_response($response, $order_no)
 
         // The signature only proves the payment belongs to the Razorpay order held
         // in the session. That order may have been created for an older, smaller
-        // total, so the paid amount must also match this order's current total.
-        $payment  = getRazorpayApiInstance()->payment->fetch($razorpayPaymentId);
-        $mismatch = razorpay_payment_mismatch($payment, $order);
+        // total, so its amount must also match this order's current total.
+        $razorpayOrderId = EDD()->session->get(getOrderSessionKey($order_no));
+        $razorpayOrder   = getRazorpayApiInstance()->order->fetch($razorpayOrderId);
+        $mismatch        = razorpay_order_mismatch($razorpayOrder, $order);
 
         if ($mismatch === null)
         {
@@ -145,8 +146,8 @@ function razorpay_check_response($response, $order_no)
     }
     catch (Exception $e)
     {
-        // The signature is valid, so the buyer has paid, but the payment could not be
-        // fetched from Razorpay (network or API error) to check the amount. Leave the
+        // The signature is valid, so the buyer has paid, but the Razorpay order could not
+        // be fetched (network or API error) to check the amount. Leave the
         // order pending for the order.paid webhook to settle, and send the buyer to the
         // receipt (which shows it as pending) with an empty cart, not back to checkout
         // where they could pay again.
@@ -172,24 +173,24 @@ function razorpay_check_response($response, $order_no)
 }
 
 /**
- * Check that a Razorpay payment pays this EDD order in full: the amount (in the
- * smallest currency unit) and the currency must equal the order's.
+ * Check that a Razorpay order was created for this EDD order's total: the amount (in
+ * the smallest currency unit) and the currency must equal the EDD order's.
  * Shared by the payment-return callback and the order.paid webhook.
  *
- * @param  array|ArrayAccess $payment Razorpay payment entity
+ * @param  array|ArrayAccess $razorpayOrder Razorpay order entity
  * @param  EDD_Payment       $order
- * @return string|null null when the payment matches the order, otherwise the reason
+ * @return string|null null when the Razorpay order matches the EDD order, otherwise the reason
  */
-function razorpay_payment_mismatch($payment, $order)
+function razorpay_order_mismatch($razorpayOrder, $order)
 {
     $expectedAmount = (int) round($order->total * 100);
 
-    if ((int) $payment['amount'] !== $expectedAmount)
+    if ((int) $razorpayOrder['amount'] !== $expectedAmount)
     {
         return 'Amount mismatch.';
     }
 
-    if (strtoupper((string) $payment['currency']) !== strtoupper((string) $order->currency))
+    if (strtoupper((string) $razorpayOrder['currency']) !== strtoupper((string) $order->currency))
     {
         return 'Currency mismatch.';
     }

@@ -123,9 +123,9 @@ class RZP_EDD_Webhook
 
         $razorpayPaymentId = $data['payload']['payment']['entity']['id'];
 
-        $payment = $this->getPaymentEntity($razorpayPaymentId, $data);
+        $razorpayOrder = $this->getOrderEntity($data['payload']['order']['entity']['id'], $data);
 
-        $mismatch = razorpay_payment_mismatch($payment, $order);
+        $mismatch = razorpay_order_mismatch($razorpayOrder, $order);
 
         if ($mismatch === null)
         {
@@ -142,17 +142,17 @@ class RZP_EDD_Webhook
         exit;
     }
 
-    protected function getPaymentEntity($razorpayPaymentId, $data)
+    protected function getOrderEntity($razorpayOrderId, $data)
     {
         try
         {
-            $payment = $this->api->payment->fetch($razorpayPaymentId);
+            $razorpayOrder = $this->api->order->fetch($razorpayOrderId);
         }
         catch (Exception $e)
         {
             $log = array(
                 'message'         => $e->getMessage(),
-                'payment_id'      => $razorpayPaymentId,
+                'order_id'        => $razorpayOrderId,
                 'event'           => $data['event']
             );
 
@@ -161,7 +161,7 @@ class RZP_EDD_Webhook
             exit;
         }
 
-        return $payment;
+        return $razorpayOrder;
     }
 
     /**
