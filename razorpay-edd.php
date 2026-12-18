@@ -78,7 +78,7 @@ function razorpay_check_response($response, $order_no)
     $razorpayPaymentId = "";
     $error_message = 'Payment failed. Please try again.';
 
-    // Security (STRIX-17723): authorise the callback before any state change.
+    // Authorise the callback before any state change.
     if (razorpay_is_valid_callback($order_no) === false)
     {
         return;
@@ -218,7 +218,7 @@ function getOrderSessionKey($order_no)
 }
 
 /**
- * Authorises a Razorpay payment-return callback before any order mutation (STRIX-17723).
+ * Authorises a Razorpay payment-return callback before any order mutation. 
  * @param  mixed $order_no
  * @return bool
  */
