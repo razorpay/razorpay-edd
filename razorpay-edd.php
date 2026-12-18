@@ -81,10 +81,35 @@ function razorpay_check_response($response, $order_no)
     // Authorise the callback before any state change.
     if (razorpay_is_valid_callback($order_no) === false)
     {
+        if (function_exists('edd_debug_log'))
+        {
+            edd_debug_log('Razorpay: rejected an unauthorised payment-return callback.');
+        }
         return;
     }
 
     $order_no = (int) $order_no;
+
+    $currentStatus = edd_get_payment_status($order_no);
+
+    // Idempotency: the order.paid webhook may settle the order before this
+    // browser callback arrives. Do not re-transition a completed order; still
+    // finish the shopper's own flow with a receipt and an emptied cart.
+    if (in_array($currentStatus, array('publish', 'complete'), true) === true)
+    {
+        edd_empty_cart();
+        edd_send_to_success_page();
+
+        return;
+    }
+
+    // Already in a terminal non-paid state: redirect without re-transitioning.
+    if (in_array($currentStatus, array('failed', 'refunded', 'revoked'), true) === true)
+    {
+        edd_send_back_to_checkout();
+
+        return;
+    }
 
     if ($order_no  and (empty($response[RAZORPAY_PAYMENT_ID]) === false))
     {
@@ -248,14 +273,6 @@ function razorpay_is_valid_callback($order_no)
     $payment = edd_get_payment($order_no);
 
     if (empty($payment) or empty($payment->ID) or ((int) $payment->ID !== $order_no))
-    {
-        return false;
-    }
-
-    // Terminal-state guard: never re-transition an already-settled order.
-    $terminalStatuses = array('publish', 'failed', 'refunded', 'revoked', 'abandoned');
-
-    if (in_array($payment->status, $terminalStatuses, true) === true)
     {
         return false;
     }
