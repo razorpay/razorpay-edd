@@ -78,6 +78,16 @@ function razorpay_check_response($response, $order_no)
     $error_message = 'Payment failed. Please try again.';
     $order_no = absint($order_no);
 
+    // Only the shopper whose checkout created this order may act on it.
+    if (razorpay_is_valid_callback($order_no) === false)
+    {
+        if (function_exists('edd_debug_log'))
+        {
+            edd_debug_log('Razorpay: rejected an unauthorised payment-return callback.');
+        }
+        return;
+    }
+
     $order = edd_get_payment($order_no);
 
     if ($order === false)
@@ -92,7 +102,12 @@ function razorpay_check_response($response, $order_no)
     // full here; empty it so the purchased items cannot be checked out again.
     if (edd_is_payment_complete($order_no) === true)
     {
-        edd_empty_cart();
+        // Only a signed payment return may empty the cart, not a refresh, bookmark or link.
+        if (razorpay_callback_is_signed($order_no, $response) === true)
+        {
+            edd_empty_cart();
+        }
+
         edd_send_to_success_page();
         return;
     }
@@ -317,6 +332,44 @@ function verifySignature(int $order_no, array $response)
 function getOrderSessionKey($order_no)
 {
     return RAZORPAY_ORDER_ID . $order_no;
+}
+
+/**
+ * Authorises a payment-return callback: only the shopper whose checkout created the order holds its Razorpay order id in session.
+ * @param  int $order_no
+ * @return bool
+ */
+function razorpay_is_valid_callback($order_no)
+{
+    return (($order_no > 0) and (empty(EDD()->session->get(getOrderSessionKey($order_no))) === false));
+}
+
+/**
+ * Whether the callback carries a valid Razorpay payment signature for this order.
+ * @param  int   $order_no
+ * @param  array $response
+ * @return bool
+ */
+function razorpay_callback_is_signed($order_no, $response)
+{
+    foreach (array(RAZORPAY_PAYMENT_ID, RAZORPAY_SIGNATURE) as $field)
+    {
+        if ((empty($response[$field]) === true) or (is_string($response[$field]) === false))
+        {
+            return false;
+        }
+    }
+
+    try
+    {
+        verifySignature($order_no, $response);
+    }
+    catch (Errors\SignatureVerificationError $e)
+    {
+        return false;
+    }
+
+    return true;
 }
 
 /**
