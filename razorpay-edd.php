@@ -74,7 +74,17 @@ add_action('init', 'razorpay_get_redirect_response');
 function razorpay_check_response($response, $order_no)
 {
     $success = false;
+    $error = "";
+    $razorpayPaymentId = "";
     $error_message = 'Payment failed. Please try again.';
+
+    // Security (STRIX-17723): authorise the callback before any state change.
+    if (razorpay_is_valid_callback($order_no) === false)
+    {
+        return;
+    }
+
+    $order_no = (int) $order_no;
 
     if ($order_no  and (empty($response[RAZORPAY_PAYMENT_ID]) === false))
     {
@@ -130,7 +140,7 @@ function updateOrder($success, $razorpayPaymentId, $order_no, $error, $error_mes
     {
         $comments = '';
 
-        if (isset($razorpayPaymentId))
+        if (empty($razorpayPaymentId) === false)
         {
             $comments = __( 'Razorpay Transaction ID: ', 'edd-razorpay-gateway' ) . $razorpayPaymentId . "\n";
         }
@@ -205,6 +215,52 @@ function verifySignature(int $order_no, array $response)
 function getOrderSessionKey($order_no)
 {
     return RAZORPAY_ORDER_ID . $order_no;
+}
+
+/**
+ * Authorises a Razorpay payment-return callback before any order mutation (STRIX-17723).
+ * @param  mixed $order_no
+ * @return bool
+ */
+function razorpay_is_valid_callback($order_no)
+{
+    // Positive-integer id only ($_REQUEST values arrive as strings).
+    if ((is_int($order_no) === false) and
+        ((is_string($order_no) === false) or (ctype_digit($order_no) === false)))
+    {
+        return false;
+    }
+
+    $order_no = (int) $order_no;
+
+    if ($order_no <= 0)
+    {
+        return false;
+    }
+
+    // Session binding to the shopper who initiated this purchase.
+    if (empty(EDD()->session->get(getOrderSessionKey($order_no))))
+    {
+        return false;
+    }
+
+    // Must be a real EDD order, not an arbitrary WordPress post.
+    $payment = edd_get_payment($order_no);
+
+    if (empty($payment) or empty($payment->ID) or ((int) $payment->ID !== $order_no))
+    {
+        return false;
+    }
+
+    // Terminal-state guard: never re-transition an already-settled order.
+    $terminalStatuses = array('publish', 'failed', 'refunded', 'revoked', 'abandoned');
+
+    if (in_array($payment->status, $terminalStatuses, true) === true)
+    {
+        return false;
+    }
+
+    return true;
 }
 
 /**
