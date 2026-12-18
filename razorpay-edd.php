@@ -2,8 +2,8 @@
 /*
 Plugin Name: Razorpay for Easy Digital Download
 Description: Razorpay gateway for Easy Digital Downloads
-Version: 2.1.2
-Stable tag: 2.1.2
+Version: 2.1.3
+Stable tag: 2.1.3
 Author: Team Razorpay
 Author URI: http://razorpay.com
 License: GPLv2 or later
@@ -74,11 +74,11 @@ add_action('init', 'razorpay_get_redirect_response');
 function razorpay_check_response($response, $order_no)
 {
     $success = false;
-    $error = "";
-    $razorpayPaymentId = "";
+    $error = '';
     $error_message = 'Payment failed. Please try again.';
+    $order_no = absint($order_no);
 
-    // Authorise the callback before any state change.
+    // Only the shopper whose checkout created this order may act on it.
     if (razorpay_is_valid_callback($order_no) === false)
     {
         if (function_exists('edd_debug_log'))
@@ -88,44 +88,91 @@ function razorpay_check_response($response, $order_no)
         return;
     }
 
-    $order_no = (int) $order_no;
+    $order = edd_get_payment($order_no);
 
-    $currentStatus = edd_get_payment_status($order_no);
-
-    // Idempotency: the order.paid webhook may settle the order before this
-    // browser callback arrives. Do not re-transition a completed order; still
-    // finish the shopper's own flow with a receipt and an emptied cart.
-    if (in_array($currentStatus, array('publish', 'complete'), true) === true)
-    {
-        edd_empty_cart();
-        edd_send_to_success_page();
-
-        return;
-    }
-
-    // Already in a terminal non-paid state: redirect without re-transitioning.
-    if (in_array($currentStatus, array('failed', 'refunded', 'revoked'), true) === true)
+    if ($order === false)
     {
         edd_send_back_to_checkout();
-
         return;
     }
 
-    if ($order_no  and (empty($response[RAZORPAY_PAYMENT_ID]) === false))
+    // Already settled (for example by the order.paid webhook, or a repeated form
+    // submit): never settle it again or flip it to failed. The webhook settles the
+    // order in Razorpay's request, not the buyer's, so the buyer's cart is still
+    // full here; empty it so the purchased items cannot be checked out again.
+    if (edd_is_payment_complete($order_no) === true)
     {
-        $error = "";
-        $success = false;
-        $razorpayPaymentId = sanitize_text_field($response[RAZORPAY_PAYMENT_ID]);
-
-        try
+        // Only a signed payment return may empty the cart, not a refresh, bookmark or link.
+        if (razorpay_callback_is_signed($order_no, $response) === true)
         {
-            verifySignature($order_no, $response);
+            edd_empty_cart();
+        }
+
+        edd_send_to_success_page();
+        return;
+    }
+
+    // Only a pending order can be settled by the return callback.
+    if ($order->status !== 'pending')
+    {
+        edd_send_back_to_checkout();
+        return;
+    }
+
+    // The callback URL is public and order ids are guessable, so a callback that does
+    // not prove itself (no payment id, or a bad signature) must not change the order:
+    // anyone could otherwise mark another shopper's pending order as failed. Razorpay
+    // checkout only posts here after a successful payment (closing the modal goes to
+    // the checkout page), so leave the order pending and send the visitor back.
+    if (empty($response[RAZORPAY_PAYMENT_ID]) === true)
+    {
+        edd_set_error('server_direct_validation', __($error_message, 'edd-razorpay-gateway'));
+        edd_send_back_to_checkout();
+        return;
+    }
+
+    $razorpayPaymentId = sanitize_text_field($response[RAZORPAY_PAYMENT_ID]);
+
+    try
+    {
+        verifySignature($order_no, $response);
+
+        // The signature only proves the payment belongs to the Razorpay order held
+        // in the session. That order may have been created for an older, smaller
+        // total, so its amount must also match this order's current total.
+        $razorpayOrderId = EDD()->session->get(getOrderSessionKey($order_no));
+        $razorpayOrder   = getRazorpayApiInstance()->order->fetch($razorpayOrderId);
+        $mismatch        = razorpay_order_mismatch($razorpayOrder, $order);
+
+        if ($mismatch === null)
+        {
             $success = true;
         }
-        catch (Errors\SignatureVerificationError $e)
+        else
         {
-            $error = 'EDD_ERROR: Payment to Razorpay Failed. ' . $e->getMessage();
+            $error = 'EDD_ERROR: Payment to Razorpay Failed. ' . $mismatch;
         }
+    }
+    catch (Errors\SignatureVerificationError $e)
+    {
+        edd_set_error('server_direct_validation', __($error_message, 'edd-razorpay-gateway'));
+        edd_send_back_to_checkout();
+        return;
+    }
+    catch (Exception $e)
+    {
+        // The signature is valid, so the buyer has paid, but the Razorpay order could not
+        // be fetched (network or API error) to check the amount. Leave the
+        // order pending for the order.paid webhook to settle, and send the buyer to the
+        // receipt (which shows it as pending) with an empty cart, not back to checkout
+        // where they could pay again.
+        edd_insert_payment_note($order_no, 'Razorpay Transaction ID: ' . $razorpayPaymentId .
+            "\nEDD_ERROR: Could not verify the payment with Razorpay. " . $e->getMessage());
+        edd_empty_cart();
+        // The confirmation page (or the success page when none is set) is the page on
+        // which EDD runs the edd_payment_confirm_razorpay filter that adds the notice.
+        edd_redirect(add_query_arg('payment-confirmation', 'razorpay', edd_get_confirmation_page_uri()));
+        return;
     }
 
     updateOrder($success, $razorpayPaymentId, $order_no, $error, $error_message);
@@ -139,6 +186,51 @@ function razorpay_check_response($response, $order_no)
         edd_send_back_to_checkout();
     }
 }
+
+/**
+ * Check that a Razorpay order was created for this EDD order's total: the amount (in
+ * the smallest currency unit) and the currency must equal the EDD order's.
+ * Shared by the payment-return callback and the order.paid webhook.
+ *
+ * @param  array|ArrayAccess $razorpayOrder Razorpay order entity
+ * @param  EDD_Payment       $order
+ * @return string|null null when the Razorpay order matches the EDD order, otherwise the reason
+ */
+function razorpay_order_mismatch($razorpayOrder, $order)
+{
+    $expectedAmount = (int) round($order->total * 100);
+
+    if ((int) $razorpayOrder['amount'] !== $expectedAmount)
+    {
+        return 'Amount mismatch.';
+    }
+
+    if (strtoupper((string) $razorpayOrder['currency']) !== strtoupper((string) $order->currency))
+    {
+        return 'Currency mismatch.';
+    }
+
+    return null;
+}
+
+/**
+ * Notice on the success page when the payment-return callback could not confirm the
+ * payment with Razorpay (see razorpay_check_response). The receipt below it shows the
+ * order as pending until the order.paid webhook settles it.
+ *
+ * @param  string $content success page content
+ * @return string
+ */
+function razorpay_payment_confirm_content($content)
+{
+    $notice = '<div class="edd-alert edd-alert-warn"><p>' .
+        esc_html__('We could not confirm your payment with Razorpay yet. If you were charged, your order will be updated shortly.', 'edd-razorpay-gateway') .
+        '</p></div>';
+
+    return $notice . $content;
+}
+
+add_filter('edd_payment_confirm_razorpay', 'razorpay_payment_confirm_content');
 
 function updateOrder($success, $razorpayPaymentId, $order_no, $error, $error_message)
 {
@@ -165,7 +257,7 @@ function updateOrder($success, $razorpayPaymentId, $order_no, $error, $error_mes
     {
         $comments = '';
 
-        if (empty($razorpayPaymentId) === false)
+        if (isset($razorpayPaymentId))
         {
             $comments = __( 'Razorpay Transaction ID: ', 'edd-razorpay-gateway' ) . $razorpayPaymentId . "\n";
         }
@@ -243,36 +335,36 @@ function getOrderSessionKey($order_no)
 }
 
 /**
- * Authorises a Razorpay payment-return callback before any order mutation. 
- * @param  mixed $order_no
+ * Authorises a payment-return callback: only the shopper whose checkout created the order holds its Razorpay order id in session.
+ * @param  int $order_no
  * @return bool
  */
 function razorpay_is_valid_callback($order_no)
 {
-    // Positive-integer id only ($_REQUEST values arrive as strings).
-    if ((is_int($order_no) === false) and
-        ((is_string($order_no) === false) or (ctype_digit($order_no) === false)))
+    return (($order_no > 0) and (empty(EDD()->session->get(getOrderSessionKey($order_no))) === false));
+}
+
+/**
+ * Whether the callback carries a valid Razorpay payment signature for this order.
+ * @param  int   $order_no
+ * @param  array $response
+ * @return bool
+ */
+function razorpay_callback_is_signed($order_no, $response)
+{
+    foreach (array(RAZORPAY_PAYMENT_ID, RAZORPAY_SIGNATURE) as $field)
     {
-        return false;
+        if ((empty($response[$field]) === true) or (is_string($response[$field]) === false))
+        {
+            return false;
+        }
     }
 
-    $order_no = (int) $order_no;
-
-    if ($order_no <= 0)
+    try
     {
-        return false;
+        verifySignature($order_no, $response);
     }
-
-    // Session binding to the shopper who initiated this purchase.
-    if (empty(EDD()->session->get(getOrderSessionKey($order_no))))
-    {
-        return false;
-    }
-
-    // Must be a real EDD order, not an arbitrary WordPress post.
-    $payment = edd_get_payment($order_no);
-
-    if (empty($payment) or empty($payment->ID) or ((int) $payment->ID !== $order_no))
+    catch (Errors\SignatureVerificationError $e)
     {
         return false;
     }
@@ -318,7 +410,7 @@ function createRazorpayOrderId(int $order_no, array $payment)
     $api = getRazorpayApiInstance();
 
     $data = array(
-        'receipt'         => $order_no,
+        'receipt'         => (string) $order_no,
         'amount'          => (int) round($payment['price'] * 100),
         'currency'        => $payment['currency'],
         'payment_capture' => (getSetting('payment_action') === AUTHORIZE) ? 0 : 1,
