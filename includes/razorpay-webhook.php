@@ -24,7 +24,8 @@ class RZP_EDD_Webhook
     /**
      * Process a Razorpay Webhook. We exit in the following cases:
      * - Successful processed
-     * - Exception while fetching the payment
+     * - The payment could not be confirmed with Razorpay yet: with HTTP 503, so that
+     *   Razorpay delivers the event again
      *
      * It passes on the webhook in the following cases:
      * - invoice_id set in payment.authorized
@@ -104,64 +105,74 @@ class RZP_EDD_Webhook
             return;
         }
 
-        //
-        // Order entity should be sent as part of the webhook payload
-        //
-        $orderId = $data['payload']['order']['entity']['notes']['edd_order_id'];
-
-        $order = new EDD_Payment($orderId);
-
-        // If it is already marked as paid or failed, ignore the event
-        if ($order->status === 'publish' or $order->status === 'failed')
+        // An order.paid payload carries both the payment and the order; ignore one without.
+        if ((isset($data['payload']['payment']['entity']['id']) === false) or
+            (isset($data['payload']['order']['entity']['id']) === false) or
+            (is_string($data['payload']['payment']['entity']['id']) === false) or
+            (is_string($data['payload']['order']['entity']['id']) === false))
         {
             return;
         }
 
-        $success = false;
-        $error = "";
-        $errorMessage = 'The payment has failed.';
+        //
+        // Order entity should be sent as part of the webhook payload, with the EDD
+        // order id in its notes. Ignore the event unless that names an existing order.
+        //
+        $orderId = 0;
+
+        if (isset($data['payload']['order']['entity']['notes']['edd_order_id']) === true)
+        {
+            $orderId = razorpay_parse_order_id($data['payload']['order']['entity']['notes']['edd_order_id']);
+        }
+
+        $order = ($orderId > 0) ? edd_get_payment($orderId) : false;
+
+        // Only a pending order can be settled. A signed webhook body stays valid
+        // indefinitely, so a replayed or retried order.paid must not reopen an order that
+        // is complete, refunded or revoked: skipping only publish and failed let those through.
+        if (($order === false) or ($order->status !== 'pending'))
+        {
+            return;
+        }
 
         $razorpayPaymentId = $data['payload']['payment']['entity']['id'];
+        $razorpayOrderId   = $data['payload']['order']['entity']['id'];
+        $paymentIdText     = sanitize_text_field($razorpayPaymentId);
 
-        $razorpayOrder = $this->getOrderEntity($data['payload']['order']['entity']['id'], $data);
+        // The payload is a snapshot from when the event was first sent: the order and
+        // payment are checked as Razorpay holds them now (see razorpay_verify_payment), so
+        // a replayed event cannot settle a refunded payment.
+        $verdict = razorpay_verify_payment($order, $razorpayOrderId, $razorpayPaymentId);
 
-        $mismatch = razorpay_order_mismatch($razorpayOrder, $order);
-
-        if ($mismatch === null)
+        if ($verdict['outcome'] === RAZORPAY_EDD_RETRY)
         {
-            $success = true;
-        }
-        else
-        {
-            $error = 'EDD_ERROR: Payment to Razorpay Failed. ' . $mismatch;
-        }
+            // Not confirmed now (Razorpay unreachable, or the capture not yet visible).
+            // Answer with an error, so that Razorpay delivers the event again later, and
+            // check again in the background too.
+            error_log(json_encode(array(
+                'message'    => $verdict['reason'],
+                'payment_id' => $razorpayPaymentId,
+                'event'      => $data['event'],
+            )));
 
-        updateOrder($success, $razorpayPaymentId, $orderId, $error, $errorMessage);
-
-        // Graceful exit since payment is now processed.
-        exit;
-    }
-
-    protected function getOrderEntity($razorpayOrderId, $data)
-    {
-        try
-        {
-            $razorpayOrder = $this->api->order->fetch($razorpayOrderId);
-        }
-        catch (Exception $e)
-        {
-            $log = array(
-                'message'         => $e->getMessage(),
-                'order_id'        => $razorpayOrderId,
-                'event'           => $data['event']
-            );
-
-            error_log(json_encode($log));
-
+            razorpay_schedule_recheck($orderId, $razorpayOrderId, $razorpayPaymentId);
+            status_header(503);
             exit;
         }
 
-        return $razorpayOrder;
+        if ($verdict['outcome'] === RAZORPAY_EDD_REFUNDED)
+        {
+            razorpay_add_note_once($orderId, razorpay_payment_note($paymentIdText, $verdict['reason']));
+            exit;
+        }
+
+        $success = ($verdict['outcome'] === RAZORPAY_EDD_SETTLE);
+        $error   = ($success === true) ? '' : 'EDD_ERROR: Payment to Razorpay Failed. ' . $verdict['reason'];
+
+        updateOrder($success, $paymentIdText, $orderId, $error, 'The payment has failed.');
+
+        // Graceful exit since payment is now processed.
+        exit;
     }
 
     /**
