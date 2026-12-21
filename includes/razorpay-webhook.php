@@ -24,7 +24,8 @@ class RZP_EDD_Webhook
     /**
      * Process a Razorpay Webhook. We exit in the following cases:
      * - Successful processed
-     * - Exception while fetching the payment
+     * - The payment could not be confirmed with Razorpay yet: with HTTP 503, so that
+     *   Razorpay delivers the event again
      *
      * It passes on the webhook in the following cases:
      * - invoice_id set in payment.authorized
@@ -104,6 +105,15 @@ class RZP_EDD_Webhook
             return;
         }
 
+        // An order.paid payload carries both the payment and the order; ignore one without.
+        if ((isset($data['payload']['payment']['entity']['id']) === false) or
+            (isset($data['payload']['order']['entity']['id']) === false) or
+            (is_string($data['payload']['payment']['entity']['id']) === false) or
+            (is_string($data['payload']['order']['entity']['id']) === false))
+        {
+            return;
+        }
+
         //
         // Order entity should be sent as part of the webhook payload, with the EDD
         // order id in its notes. Ignore the event unless that names an existing order.
@@ -125,101 +135,44 @@ class RZP_EDD_Webhook
             return;
         }
 
-        $success = false;
-        $error = "";
-        $errorMessage = 'The payment has failed.';
-
         $razorpayPaymentId = $data['payload']['payment']['entity']['id'];
         $razorpayOrderId   = $data['payload']['order']['entity']['id'];
+        $paymentIdText     = sanitize_text_field($razorpayPaymentId);
 
-        $razorpayOrder = $this->getOrderEntity($razorpayOrderId, $data);
+        // The payload is a snapshot from when the event was first sent: the order and
+        // payment are checked as Razorpay holds them now (see razorpay_verify_payment), so
+        // a replayed event cannot settle a refunded payment.
+        $verdict = razorpay_verify_payment($order, $razorpayOrderId, $razorpayPaymentId);
 
-        // The payload's payment is a snapshot from when the event was first sent; fetch
-        // its current state so a replayed event cannot settle a refunded payment.
-        $razorpayPayment = $this->getPaymentEntity($razorpayPaymentId, $data);
-
-        $mismatch = razorpay_order_mismatch($razorpayOrder, $order);
-
-        // Paid but not yet captured: leave the order pending (see razorpay_check_response).
-        if (($mismatch === null) and (razorpay_payment_awaiting_capture($razorpayPayment) === true))
+        if ($verdict['outcome'] === RAZORPAY_EDD_RETRY)
         {
-            return;
+            // Not confirmed now (Razorpay unreachable, or the capture not yet visible).
+            // Answer with an error, so that Razorpay delivers the event again later, and
+            // check again in the background too.
+            error_log(json_encode(array(
+                'message'    => $verdict['reason'],
+                'payment_id' => $razorpayPaymentId,
+                'event'      => $data['event'],
+            )));
+
+            razorpay_schedule_recheck($orderId, $razorpayOrderId, $razorpayPaymentId);
+            status_header(503);
+            exit;
         }
 
-        if ($mismatch === null)
+        if ($verdict['outcome'] === RAZORPAY_EDD_REFUNDED)
         {
-            $mismatch = razorpay_payment_mismatch($razorpayPayment, $razorpayOrderId);
+            razorpay_add_note_once($orderId, razorpay_payment_note($paymentIdText, $verdict['reason']));
+            exit;
         }
 
-        if ($mismatch === null)
-        {
-            $success = true;
-        }
-        else
-        {
-            $error = 'EDD_ERROR: Payment to Razorpay Failed. ' . $mismatch;
-        }
+        $success = ($verdict['outcome'] === RAZORPAY_EDD_SETTLE);
+        $error   = ($success === true) ? '' : 'EDD_ERROR: Payment to Razorpay Failed. ' . $verdict['reason'];
 
-        updateOrder($success, $razorpayPaymentId, $orderId, $error, $errorMessage);
+        updateOrder($success, $paymentIdText, $orderId, $error, 'The payment has failed.');
 
         // Graceful exit since payment is now processed.
         exit;
-    }
-
-    protected function getOrderEntity($razorpayOrderId, $data)
-    {
-        try
-        {
-            $razorpayOrder = $this->api->order->fetch($razorpayOrderId);
-
-            // Not the order asked for (an empty or non-JSON body, say): proves nothing.
-            if (razorpay_is_entity($razorpayOrder, $razorpayOrderId) === false)
-            {
-                throw new Exception('Unexpected response from Razorpay.');
-            }
-        }
-        catch (Exception $e)
-        {
-            $log = array(
-                'message'         => $e->getMessage(),
-                'order_id'        => $razorpayOrderId,
-                'event'           => $data['event']
-            );
-
-            error_log(json_encode($log));
-
-            exit;
-        }
-
-        return $razorpayOrder;
-    }
-
-    protected function getPaymentEntity($razorpayPaymentId, $data)
-    {
-        try
-        {
-            $razorpayPayment = $this->api->payment->fetch($razorpayPaymentId);
-
-            // Not the payment asked for (an empty or non-JSON body, say): proves nothing.
-            if (razorpay_is_entity($razorpayPayment, $razorpayPaymentId) === false)
-            {
-                throw new Exception('Unexpected response from Razorpay.');
-            }
-        }
-        catch (Exception $e)
-        {
-            $log = array(
-                'message'         => $e->getMessage(),
-                'payment_id'      => $razorpayPaymentId,
-                'event'           => $data['event']
-            );
-
-            error_log(json_encode($log));
-
-            exit;
-        }
-
-        return $razorpayPayment;
     }
 
     /**
