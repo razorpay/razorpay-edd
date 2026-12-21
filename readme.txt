@@ -3,7 +3,7 @@ Contributors: razorpay
 Tags: razorpay, payments, india, easy digital downloads, edd
 Requires at least: 3.9.2
 Tested up to: 5.3.2
-Stable tag: 2.1.3
+Stable tag: 2.1.4
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,6 +32,12 @@ that the directory is named `edd-razorpay`.
 4. The Payment Action should be set to "Authorize and Capture". If you want to capture payments manually from the Dashboard after manual verification, set it to "Authorize".
 
 == Changelog =
+
+= 2.1.4 =
+* Security fixes for the payment-return callback and the order.paid webhook.
+* Verify the payment with Razorpay before completing an order; an already completed or refunded order is never changed again.
+* Capture authorized payments automatically when Payment Action is "Authorize and Capture".
+* Retry orders whose payment could not be confirmed right away.
 
 = 2.1.3 =
 * Verify paid amount and currency in the payment-return callback.
