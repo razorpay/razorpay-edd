@@ -105,14 +105,22 @@ class RZP_EDD_Webhook
         }
 
         //
-        // Order entity should be sent as part of the webhook payload
+        // Order entity should be sent as part of the webhook payload, with the EDD
+        // order id in its notes. Ignore the event unless that names an existing order.
         //
-        $orderId = $data['payload']['order']['entity']['notes']['edd_order_id'];
+        $orderId = 0;
 
-        $order = new EDD_Payment($orderId);
+        if (isset($data['payload']['order']['entity']['notes']['edd_order_id']) === true)
+        {
+            $orderId = razorpay_parse_order_id($data['payload']['order']['entity']['notes']['edd_order_id']);
+        }
 
-        // If it is already marked as paid or failed, ignore the event
-        if ($order->status === 'publish' or $order->status === 'failed')
+        $order = ($orderId > 0) ? edd_get_payment($orderId) : false;
+
+        // Only a pending order can be settled. A signed webhook body stays valid
+        // indefinitely, so a replayed or retried order.paid must not reopen an order that
+        // is complete, refunded or revoked: skipping only publish and failed let those through.
+        if (($order === false) or ($order->status !== 'pending'))
         {
             return;
         }
@@ -122,10 +130,26 @@ class RZP_EDD_Webhook
         $errorMessage = 'The payment has failed.';
 
         $razorpayPaymentId = $data['payload']['payment']['entity']['id'];
+        $razorpayOrderId   = $data['payload']['order']['entity']['id'];
 
-        $razorpayOrder = $this->getOrderEntity($data['payload']['order']['entity']['id'], $data);
+        $razorpayOrder = $this->getOrderEntity($razorpayOrderId, $data);
+
+        // The payload's payment is a snapshot from when the event was first sent; fetch
+        // its current state so a replayed event cannot settle a refunded payment.
+        $razorpayPayment = $this->getPaymentEntity($razorpayPaymentId, $data);
 
         $mismatch = razorpay_order_mismatch($razorpayOrder, $order);
+
+        // Paid but not yet captured: leave the order pending (see razorpay_check_response).
+        if (($mismatch === null) and (razorpay_payment_awaiting_capture($razorpayPayment) === true))
+        {
+            return;
+        }
+
+        if ($mismatch === null)
+        {
+            $mismatch = razorpay_payment_mismatch($razorpayPayment, $razorpayOrderId);
+        }
 
         if ($mismatch === null)
         {
@@ -147,6 +171,12 @@ class RZP_EDD_Webhook
         try
         {
             $razorpayOrder = $this->api->order->fetch($razorpayOrderId);
+
+            // Not the order asked for (an empty or non-JSON body, say): proves nothing.
+            if (razorpay_is_entity($razorpayOrder, $razorpayOrderId) === false)
+            {
+                throw new Exception('Unexpected response from Razorpay.');
+            }
         }
         catch (Exception $e)
         {
@@ -162,6 +192,34 @@ class RZP_EDD_Webhook
         }
 
         return $razorpayOrder;
+    }
+
+    protected function getPaymentEntity($razorpayPaymentId, $data)
+    {
+        try
+        {
+            $razorpayPayment = $this->api->payment->fetch($razorpayPaymentId);
+
+            // Not the payment asked for (an empty or non-JSON body, say): proves nothing.
+            if (razorpay_is_entity($razorpayPayment, $razorpayPaymentId) === false)
+            {
+                throw new Exception('Unexpected response from Razorpay.');
+            }
+        }
+        catch (Exception $e)
+        {
+            $log = array(
+                'message'         => $e->getMessage(),
+                'payment_id'      => $razorpayPaymentId,
+                'event'           => $data['event']
+            );
+
+            error_log(json_encode($log));
+
+            exit;
+        }
+
+        return $razorpayPayment;
     }
 
     /**
